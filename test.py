@@ -16,6 +16,7 @@ import requests
 from main import (
     DOCKERFILE,
     GO_MOD_FILE,
+    GOLANG_IMAGE_MIRRORS_ENV,
     HTTP_RETRY_ATTEMPTS,
     HTTP_RETRY_MAX_DELAY_SECONDS,
     DigestResolutionError,
@@ -322,6 +323,7 @@ class TestUpdateGoVersionInDirectory(unittest.TestCase):
 
 OLD_DIGEST = "sha256:" + "3" * 64
 NEW_DIGEST = "sha256:" + "4" * 64
+MIRROR_DIGEST = "sha256:" + "5" * 64
 
 
 def manifest_response(
@@ -582,6 +584,178 @@ class TestUpdateDigestPinnedDockerfile(unittest.TestCase):
             read_file(DOCKERFILE),
             f"FROM --platform=$BUILDPLATFORM golang:{self.latest} AS builder\n",
         )
+
+    def test_official_docker_hub_prefixes_are_supported(self):
+        setup_file_with_version(
+            DOCKERFILE,
+            "FROM docker.io/library/golang:1.2.3-alpine AS one\n"
+            "FROM library/golang:1.2.3 AS two\n",
+        )
+
+        main()
+
+        self.assertEqual(
+            read_file(DOCKERFILE),
+            f"FROM docker.io/library/golang:{self.latest}-alpine AS one\n"
+            f"FROM library/golang:{self.latest} AS two\n",
+        )
+
+    def test_unrelated_and_unconfigured_golang_images_are_ignored(self):
+        content = (
+            "FROM registry.example.com/team/golang:1.23.4 AS custom\n"
+            "FROM 123456789012.dkr.ecr.eu-central-1.amazonaws.com"
+            "/docker-hub/library/golang:1.2.3-alpine AS unconfigured\n"
+            "FROM my-golang:1.2.3-alpine AS suffix\n"
+            "FROM registry.example.com/team/my-golang:1.2.3-alpine AS other\n"
+        )
+        setup_file_with_version(DOCKERFILE, content)
+
+        main()
+
+        self.assertEqual(read_file(DOCKERFILE), content)
+
+    def test_configured_mirror_is_supported(self):
+        mirror = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/docker-hub"
+        setup_file_with_version(
+            DOCKERFILE,
+            f"FROM {mirror}/library/golang:1.2.3-alpine AS builder\n"
+            f"FROM {mirror}/team/golang:1.2.3-alpine AS custom\n"
+            "FROM scratch\n",
+        )
+
+        with patch.dict(os.environ, {GOLANG_IMAGE_MIRRORS_ENV: mirror}):
+            main()
+
+        self.assertEqual(
+            read_file(DOCKERFILE),
+            f"FROM {mirror}/library/golang:{self.latest}-alpine AS builder\n"
+            f"FROM {mirror}/team/golang:1.2.3-alpine AS custom\n"
+            "FROM scratch\n",
+        )
+
+    def test_configured_mirror_with_platform_and_port_is_supported(self):
+        prefix = "registry.example.com:5000/docker-hub/library"
+        setup_file_with_version(
+            DOCKERFILE,
+            f"FROM --platform=$BUILDPLATFORM {prefix}/golang:1.2.3-alpine\n",
+        )
+
+        with patch.dict(os.environ, {GOLANG_IMAGE_MIRRORS_ENV: f"{prefix}/"}):
+            main()
+
+        self.assertEqual(
+            read_file(DOCKERFILE),
+            f"FROM --platform=$BUILDPLATFORM {prefix}"
+            f"/golang:{self.latest}-alpine\n",
+        )
+
+    @patch("requests.Session.head")
+    @patch("main.get_registry_token", return_value="a-token")
+    def test_mirror_digest_is_resolved_against_mirror_repository(
+        self, _mock_token, mock_head
+    ):
+        mirror = "mirror.example.com/docker-hub"
+        expected_upstream_url = (
+            "https://registry-1.docker.io/v2/library/golang/manifests/"
+            f"{self.latest}-alpine"
+        )
+        expected_mirror_url = (
+            "https://mirror.example.com/v2/docker-hub/library/golang/manifests/"
+            f"{self.latest}-alpine"
+        )
+
+        def fake_head(url, **_kwargs):
+            if url == expected_upstream_url:
+                return manifest_response(200, NEW_DIGEST)
+            if url == expected_mirror_url:
+                return manifest_response(200, MIRROR_DIGEST)
+            return manifest_response(404)
+
+        mock_head.side_effect = fake_head
+        setup_file_with_version(
+            DOCKERFILE,
+            f"FROM golang:1.2.3-alpine@{OLD_DIGEST} AS upstream\n"
+            f"FROM {mirror}/library/golang:1.2.3-alpine@{OLD_DIGEST} AS mirror\n",
+        )
+
+        with patch.dict(os.environ, {GOLANG_IMAGE_MIRRORS_ENV: mirror}):
+            main()
+
+        self.assertEqual(
+            read_file(DOCKERFILE),
+            f"FROM golang:{self.latest}-alpine@{NEW_DIGEST} AS upstream\n"
+            f"FROM {mirror}/library/golang:{self.latest}-alpine@{MIRROR_DIGEST}"
+            " AS mirror\n",
+        )
+        called_urls = [call.args[0] for call in mock_head.call_args_list]
+        self.assertEqual(
+            called_urls, [expected_upstream_url, expected_mirror_url]
+        )
+
+    @patch("requests.Session.head")
+    @patch("requests.Session.get")
+    def test_mirror_digest_follows_bearer_auth_challenge(
+        self, mock_get, mock_head
+    ):
+        mirror = "mirror.example.com/docker-hub"
+        expected_url = (
+            "https://mirror.example.com/v2/docker-hub/library/golang/manifests/"
+            f"{self.latest}-alpine"
+        )
+        challenge_response = manifest_response(401)
+        challenge_response.headers["WWW-Authenticate"] = (
+            'Bearer realm="https://auth.mirror.example.com/token",'
+            'service="mirror.example.com",'
+            'scope="repository:docker-hub/library/golang:pull"'
+        )
+        mock_head.side_effect = [
+            challenge_response,
+            manifest_response(200, MIRROR_DIGEST),
+        ]
+        mock_get.return_value = MagicMock(
+            json=lambda: {"token": "mirror-token"}
+        )
+        setup_file_with_version(
+            DOCKERFILE,
+            f"FROM {mirror}/library/golang:1.2.3-alpine@{OLD_DIGEST}\n",
+        )
+
+        with patch.dict(os.environ, {GOLANG_IMAGE_MIRRORS_ENV: mirror}):
+            main()
+
+        self.assertEqual(
+            read_file(DOCKERFILE),
+            f"FROM {mirror}/library/golang:{self.latest}-alpine@{MIRROR_DIGEST}\n",
+        )
+        self.assertEqual(mock_head.call_args_list[0].args[0], expected_url)
+        self.assertEqual(mock_head.call_args_list[1].args[0], expected_url)
+        self.assertEqual(
+            mock_head.call_args_list[1].kwargs["headers"]["Authorization"],
+            "Bearer mirror-token",
+        )
+        self.assertEqual(
+            mock_get.call_args.args[0], "https://auth.mirror.example.com/token"
+        )
+
+    @patch("requests.Session.head")
+    def test_unauthenticated_private_mirror_aborts_before_writing(
+        self, mock_head
+    ):
+        mirror = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/docker-hub"
+        unauthorized = manifest_response(401)
+        unauthorized.headers["WWW-Authenticate"] = 'Basic realm="ecr"'
+        mock_head.return_value = unauthorized
+        dockerfile = f"FROM {mirror}/library/golang:1.2.3-alpine@{OLD_DIGEST}\n"
+        go_mod = "module example\n\ngo 1.2.3\n"
+        setup_file_with_version(DOCKERFILE, dockerfile)
+        setup_file_with_version(GO_MOD_FILE, go_mod)
+
+        with patch.dict(os.environ, {GOLANG_IMAGE_MIRRORS_ENV: mirror}):
+            with pytest.raises(SystemExit):
+                main()
+
+        self.assertEqual(read_file(DOCKERFILE), dockerfile)
+        self.assertEqual(read_file(GO_MOD_FILE), go_mod)
 
 
 if __name__ == "__main__":

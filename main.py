@@ -21,11 +21,26 @@ GO_VERSIONS_URL = "https://go.dev/dl/?mode=json"
 LOGGING_LEVEL = os.getenv(
     "GOMOD_GO_VERSION_UPDATER_ACTION_LOGGING_LEVEL", "INFO"
 )
+GOLANG_IMAGE_MIRRORS_ENV = (
+    "GOMOD_GO_VERSION_UPDATER_ACTION_GOLANG_IMAGE_MIRRORS"
+)
 
 DOCKER_AUTH_URL = "https://auth.docker.io/token"
 DOCKER_AUTH_SERVICE = "registry.docker.io"
 DOCKER_REGISTRY_URL = "https://registry-1.docker.io"
 GOLANG_IMAGE_REPOSITORY = "library/golang"
+OFFICIAL_GOLANG_IMAGES = frozenset(
+    {
+        "golang",
+        "library/golang",
+        "docker.io/golang",
+        "docker.io/library/golang",
+        "index.docker.io/golang",
+        "index.docker.io/library/golang",
+        "registry-1.docker.io/golang",
+        "registry-1.docker.io/library/golang",
+    }
+)
 MANIFEST_MEDIA_TYPES = (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -42,12 +57,17 @@ HTTP_RETRY_MAX_DELAY_SECONDS = 60
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+BEARER_CHALLENGE_PATTERN = re.compile(r"^Bearer\s+(.*)$", re.IGNORECASE)
+AUTH_PARAM_PATTERN = re.compile(r'(\w+)="([^"]*)"')
 
-# A `FROM golang:<version><variant>[@sha256:<digest>]` line. The variant, e.g.
-# `-alpine`, and an optional digest pin are captured so that they survive - or,
-# for the digest, get updated by - a version bump.
+# A `FROM [<registry>/]golang:<version><variant>[@sha256:<digest>]` line. The
+# image path is checked against official Docker Hub Go references and any
+# explicitly configured mirrors before rewriting. The variant (e.g. `-alpine`)
+# and an optional digest pin are captured so that they survive - or, for the
+# digest, get updated by - a version bump.
 FROM_GOLANG_PATTERN = re.compile(
-    r"(?P<prefix>FROM\s+(?:--\S+\s+)*golang:)"
+    r"(?P<prefix>FROM\s+(?:--\S+\s+)*)"
+    r"(?P<image>(?:[^\s/]+/)*golang):"
     r"(?P<version>\d+\.\d+(?:\.\d+)?)"
     r"(?P<variant>[\w.\-]*)"
     r"(?:@sha256:(?P<digest>[0-9a-f]{64}))?"
@@ -163,6 +183,42 @@ def registry_session() -> requests.Session:
 REGISTRY_SESSION = registry_session()
 
 
+def parse_golang_image_mirrors(raw: str) -> Tuple[str, ...]:
+    mirrors: List[str] = []
+    for entry in re.split(r"[\n,]", raw):
+        mirror = entry.strip().rstrip("/")
+        if mirror:
+            mirrors.append(mirror)
+    return tuple(mirrors)
+
+
+def get_golang_image_mirrors() -> Tuple[str, ...]:
+    return parse_golang_image_mirrors(os.getenv(GOLANG_IMAGE_MIRRORS_ENV, ""))
+
+
+def is_allowed_golang_image(image: str, mirrors: Tuple[str, ...] = ()) -> bool:
+    if image in OFFICIAL_GOLANG_IMAGES:
+        return True
+    for mirror in mirrors:
+        if mirror.endswith("/golang"):
+            if image == mirror:
+                return True
+        elif image in (f"{mirror}/golang", f"{mirror}/library/golang"):
+            return True
+    return False
+
+
+def resolve_image_registry(image: str) -> Tuple[str, str]:
+    if image in OFFICIAL_GOLANG_IMAGES:
+        return DOCKER_REGISTRY_URL, GOLANG_IMAGE_REPOSITORY
+    if "/" not in image:
+        raise DigestResolutionError(
+            f"cannot determine registry for image {image!r}"
+        )
+    registry, repository = image.split("/", 1)
+    return f"https://{registry}", repository
+
+
 def get_registry_token(repository: str) -> str:
     response = REGISTRY_SESSION.get(
         DOCKER_AUTH_URL,
@@ -176,48 +232,93 @@ def get_registry_token(repository: str) -> str:
     return response.json()["token"]
 
 
+def get_bearer_token_from_challenge(www_authenticate: str) -> str:
+    challenge = BEARER_CHALLENGE_PATTERN.match(www_authenticate.strip())
+    if not challenge:
+        raise DigestResolutionError(
+            "registry requires authentication without a Bearer challenge"
+        )
+    params = dict(AUTH_PARAM_PATTERN.findall(challenge.group(1)))
+    realm = params.pop("realm", "")
+    if not realm.startswith("https://"):
+        raise DigestResolutionError(f"unsupported Bearer auth realm: {realm!r}")
+    token_params = {
+        k: v for k, v in params.items() if k in ("service", "scope")
+    }
+    response = REGISTRY_SESSION.get(
+        realm,
+        params=token_params,
+        timeout=HTTP_TIMEOUT,
+    )
+    response.raise_for_status()
+    body = response.json()
+    token = body.get("token") or body.get("access_token")
+    if not token:
+        raise KeyError("token")
+    return str(token)
+
+
 @lru_cache(maxsize=None)
-def get_golang_image_digest(tag: str) -> str:
-    """Return the digest that `golang:<tag>` currently resolves to.
+def get_golang_image_digest(tag: str, image: str = "golang") -> str:
+    """Return the digest that `<image>:<tag>` currently resolves to.
 
     Docker resolves a `tag@digest` reference by digest and ignores the tag, so a
     stale pin silently keeps the old image around after a version bump.
     """
-    url = f"{DOCKER_REGISTRY_URL}/v2/{GOLANG_IMAGE_REPOSITORY}/manifests/{tag}"
+    registry_url, repository = resolve_image_registry(image)
+    url = f"{registry_url}/v2/{repository}/manifests/{tag}"
     try:
-        token = get_registry_token(GOLANG_IMAGE_REPOSITORY)
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": MANIFEST_ACCEPT,
-        }
+        headers = {"Accept": MANIFEST_ACCEPT}
+        is_docker_hub = (
+            registry_url == DOCKER_REGISTRY_URL
+            and repository == GOLANG_IMAGE_REPOSITORY
+        )
+        if is_docker_hub:
+            token = get_registry_token(GOLANG_IMAGE_REPOSITORY)
+            headers["Authorization"] = f"Bearer {token}"
         response = REGISTRY_SESSION.head(
             url,
             headers=headers,
             allow_redirects=True,
             timeout=HTTP_TIMEOUT,
         )
+        if not is_docker_hub and response.status_code == 401:
+            www_authenticate = response.headers.get("WWW-Authenticate", "")
+            token = get_bearer_token_from_challenge(www_authenticate)
+            headers["Authorization"] = f"Bearer {token}"
+            response = REGISTRY_SESSION.head(
+                url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=HTTP_TIMEOUT,
+            )
         if response.status_code == 404:
             raise DigestResolutionError(
-                f"golang:{tag} does not exist in the registry (yet)"
+                f"{image}:{tag} does not exist in the registry (yet)"
             )
         response.raise_for_status()
         digest = response.headers.get("Docker-Content-Digest", "")
         if not DIGEST_PATTERN.fullmatch(digest):
             raise DigestResolutionError(
-                f"golang:{tag} returned no valid Docker-Content-Digest header"
+                f"{image}:{tag} returned no valid Docker-Content-Digest header"
             )
     except (requests.RequestException, KeyError) as e:
         # A KeyError means the auth response carried no token.
         raise DigestResolutionError(
-            f"could not resolve the digest of golang:{tag}: {e}"
+            f"could not resolve the digest of {image}:{tag}: {e}"
         ) from e
-    logging.debug(f"golang:{tag} resolves to {digest}")
+    logging.debug(f"{image}:{tag} resolves to {digest}")
     return digest
 
 
 def update_dockerfile_version_in_directory(
-    new_major: str, new_minor: str, new_patch: str
+    new_major: str,
+    new_minor: str,
+    new_patch: str,
+    mirrors: Optional[Tuple[str, ...]] = None,
 ):
+    if mirrors is None:
+        mirrors = get_golang_image_mirrors()
     # Render every Dockerfile before writing any of them, so that an
     # unresolvable digest leaves the whole repository untouched instead of
     # producing a half updated one.
@@ -231,6 +332,7 @@ def update_dockerfile_version_in_directory(
                     new_major,
                     new_minor,
                     new_patch,
+                    mirrors=mirrors,
                 )
                 if update is not None:
                     rendered[dockerfile_path] = update
@@ -249,7 +351,11 @@ def update_dockerfile_version_in_directory(
 
 
 def render_dockerfile_update(
-    dockerfile_path: str, new_major: str, new_minor: str, new_patch: str
+    dockerfile_path: str,
+    new_major: str,
+    new_minor: str,
+    new_patch: str,
+    mirrors: Tuple[str, ...],
 ) -> Optional[Tuple[str, List[str]]]:
     """Return the new content of a Dockerfile and the bumps it contains.
 
@@ -267,6 +373,11 @@ def render_dockerfile_update(
             updated_lines.append(line)
             continue
 
+        image_ref = match.group("image")
+        if not is_allowed_golang_image(image_ref, mirrors):
+            updated_lines.append(line)
+            continue
+
         version = match.group("version")
         variant = match.group("variant")
         new_version = (
@@ -278,9 +389,9 @@ def render_dockerfile_update(
             updated_lines.append(line)
             continue
 
-        image = f"{match.group('prefix')}{new_version}{variant}"
+        image = f"{match.group('prefix')}{image_ref}:{new_version}{variant}"
         if match.group("digest"):
-            image += f"@{get_golang_image_digest(f'{new_version}{variant}')}"
+            image += f"@{get_golang_image_digest(f'{new_version}{variant}', image_ref)}"
         updated_lines.append(
             line[: match.start()] + image + line[match.end() :]
         )
