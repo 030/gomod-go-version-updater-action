@@ -33,3 +33,12 @@ Optional settings for the
      with:
        extra-pr-label: something
    ```
+1. Optional: update `Dockerfile` `FROM` lines that pull the official `golang`
+   image through a mirror or pull-through cache (comma- or newline-separated
+   registry/repository prefixes). This input is not available in v0.3.8.
+   Pin a revision that declares `golang-image-mirrors` in `action.yml`
+   before adding this setting to the action step:
+   ```yml
+   with:
+     golang-image-mirrors: 123456789012.dkr.ecr.eu-central-1.amazonaws.com/docker-hub
+   ```

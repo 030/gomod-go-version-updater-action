@@ -9,6 +9,11 @@ inputs:
   github-token-for-downloading-private-go-modules:
     description: |
       Whether private go modules have to be downloaded.
+  golang-image-mirrors:
+    description: |
+      Comma- or newline-separated list of registry/mirror prefixes whose
+      golang images should be updated in Dockerfiles (for example,
+      123456789012.dkr.ecr.eu-central-1.amazonaws.com/docker-hub).
   gomod-go-version-updater-action-log-level:
     description: |
       Change the default INFO log level to: DEBUG, WARNING, ERROR or CRITICAL.
@@ -92,6 +97,9 @@ runs:
           export GOMOD_GO_VERSION_UPDATER_ACTION_LOGGING_LEVEL="${LOG_LEVEL}"
           echo "GOMOD_GO_VERSION_UPDATER_ACTION_LOGGING_LEVEL: ${GOMOD_GO_VERSION_UPDATER_ACTION_LOGGING_LEVEL}"
         fi
+        if [ -n "${GOLANG_IMAGE_MIRRORS}" ]; then
+          export GOMOD_GO_VERSION_UPDATER_ACTION_GOLANG_IMAGE_MIRRORS="${GOLANG_IMAGE_MIRRORS}"
+        fi
         set +e
         GOMOD_GO_VERSION_UPDATER_ACTION_OUTPUT=$(gomod-go-version-updater 2>&1)
         GOMOD_GO_VERSION_UPDATER_ACTION_STATUS=$?
@@ -167,6 +175,7 @@ runs:
       env:
         EXTRA_PR_LABEL: ${{ inputs.extra-pr-label }}
         GH_TOKEN: ${{ github.token }}
+        GOLANG_IMAGE_MIRRORS: ${{ inputs.golang-image-mirrors }}
         LOG_LEVEL: ${{ inputs.gomod-go-version-updater-action-log-level }}
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
